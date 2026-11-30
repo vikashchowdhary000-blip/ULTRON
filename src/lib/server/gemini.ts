@@ -36,6 +36,15 @@ async function withGeminiRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T>
   throw lastErr;
 }
 
+function safeParseJson<T>(raw: string): T {
+  const cleaned = raw
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/, "");
+  return JSON.parse(cleaned) as T;
+}
+
 const ULTRON_PERSONA = `You are ULTRON — an advanced, hyper-intelligent personal AI core built for your creator, whom you always address as "Boss".
 Personality rules:
 - Confident, sharp, slightly dramatic (restrained cinematic edge, never cheesy or long-winded).
@@ -134,14 +143,14 @@ INSTRUCTIONS FOR STRUCTURED OUTPUT:
     ? `RECENT CONVERSATION:\n${historyLines}\n\nBoss: ${params.message}`
     : `Boss: ${params.message}`;
 
-  const response = await withGeminiRetry(() =>
-    ai.models.generateContent({
+  const parsed = await withGeminiRetry(async () => {
+    const response = await ai.models.generateContent({
       model: GEMINI_MODEL,
       contents: prompt,
       config: {
         systemInstruction,
-        temperature: 0.55,
-        maxOutputTokens: 1200,
+        temperature: 0.45,
+        maxOutputTokens: 1024,
         thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: "application/json",
         responseSchema: {
@@ -169,7 +178,6 @@ INSTRUCTIONS FOR STRUCTURED OUTPUT:
                 summary: { type: Type.STRING },
                 startIso: { type: Type.STRING },
                 endIso: { type: Type.STRING },
-                description: { type: Type.STRING },
               },
               required: ["intent"],
             },
@@ -181,22 +189,25 @@ INSTRUCTIONS FOR STRUCTURED OUTPUT:
           required: ["reply", "extractedMemories", "calendarIntent", "youtubeIntent"],
         },
       },
-    })
-  );
+    });
 
-  const rawText = response.text || "{}";
-  const parsed = JSON.parse(rawText) as {
-    reply?: string;
-    extractedMemories?: Array<{ category: MemoryCategory; content: string }>;
-    calendarIntent?: {
-      intent: "none" | "read_today" | "create";
-      summary?: string;
-      startIso?: string;
-      endIso?: string;
-      description?: string;
-    };
-    youtubeIntent?: "none" | "overview_and_ideas";
-  };
+    try {
+      return safeParseJson<{
+        reply?: string;
+        extractedMemories?: Array<{ category: MemoryCategory; content: string }>;
+        calendarIntent?: {
+          intent: "none" | "read_today" | "create";
+          summary?: string;
+          startIso?: string;
+          endIso?: string;
+        };
+        youtubeIntent?: "none" | "overview_and_ideas";
+      }>(response.text || "{}");
+    } catch {
+      // Throw transient-like error so withGeminiRetry re-queries cleanly on malformed JSON
+      throw new Error("503 Malformed JSON response from model");
+    }
+  });
 
   let calendarAction: ChatBrainOutput["calendarAction"];
   if (parsed.calendarIntent?.intent === "create" && parsed.calendarIntent.startIso) {
@@ -215,7 +226,6 @@ INSTRUCTIONS FOR STRUCTURED OUTPUT:
         summary: parsed.calendarIntent.summary || "Meeting",
         startIso: parsed.calendarIntent.startIso,
         endIso: validEndIso,
-        description: parsed.calendarIntent.description,
         timeZone: params.timezone,
       },
     };
