@@ -124,7 +124,7 @@ INSTRUCTIONS FOR STRUCTURED OUTPUT:
 1. "reply": Your spoken response to Boss. Keep it sharp, confident, and brief (unless presenting requested details).
 2. "extractedMemories": Extract ONLY durable new facts about Boss from Boss's latest message (name, goals, preferences, people, ongoing tasks). Do NOT repeat existing memories, greetings, or ephemeral questions. Return [] if none.
 3. "calendarIntent":
-   - Set "intent" to "create" if Boss asks to schedule/book/set a meeting or calendar event (including Hinglish like "meeting kal 4 baje set karo"). Compute exact RFC3339 "startIso" and "endIso" using Current timestamp (${params.nowIso}) and User timezone (${params.timezone}). Default duration is 30 minutes if unspecified. Remember "kal" means tomorrow!
+   - Set "intent" to "create" if Boss asks to schedule/book/set a meeting or calendar event (including Hinglish like "meeting kal 4 baje set karo"). Compute exact RFC3339 "startIso" and "endIso" using Current timestamp (${params.nowIso}) and User timezone (${params.timezone}). Unless "subah" or "AM" is stated, assume business daytime hours (e.g., "4 baje" = 16:00 / 4:00 PM). Default duration is 30 minutes (endIso = startIso + 30 min). Remember "kal" means tomorrow!
    - Set "intent" to "read_today" if Boss asks about today's meetings/schedule and Google Calendar data wasn't already supplied above.
    - Otherwise "none".
 4. "youtubeIntent":
@@ -140,7 +140,9 @@ INSTRUCTIONS FOR STRUCTURED OUTPUT:
       contents: prompt,
       config: {
         systemInstruction,
-        temperature: 0.65,
+        temperature: 0.55,
+        maxOutputTokens: 1200,
+        thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
@@ -198,14 +200,21 @@ INSTRUCTIONS FOR STRUCTURED OUTPUT:
 
   let calendarAction: ChatBrainOutput["calendarAction"];
   if (parsed.calendarIntent?.intent === "create" && parsed.calendarIntent.startIso) {
+    const startMs = new Date(parsed.calendarIntent.startIso).getTime();
+    const parsedEndMs = parsed.calendarIntent.endIso
+      ? new Date(parsed.calendarIntent.endIso).getTime()
+      : NaN;
+    const validEndIso =
+      Number.isFinite(parsedEndMs) && parsedEndMs > startMs
+        ? parsed.calendarIntent.endIso!
+        : new Date((Number.isFinite(startMs) ? startMs : Date.now()) + 30 * 60_000).toISOString();
+
     calendarAction = {
       type: "create",
       draft: {
         summary: parsed.calendarIntent.summary || "Meeting",
         startIso: parsed.calendarIntent.startIso,
-        endIso:
-          parsed.calendarIntent.endIso ||
-          new Date(new Date(parsed.calendarIntent.startIso).getTime() + 30 * 60_000).toISOString(),
+        endIso: validEndIso,
         description: parsed.calendarIntent.description,
         timeZone: params.timezone,
       },
@@ -237,13 +246,16 @@ export async function generateMeetingSummary(params: {
   const ai = getGeminiClient();
   const memoryBlock = params.memories.map((m) => `- [${m.category}] ${m.content}`).join("\n");
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: `Analyze this live meeting/call transcript and produce a sharp executive summary for Boss.\n\nMEETING TRANSCRIPT:\n${params.transcript}`,
-    config: {
-      systemInstruction: `${ULTRON_PERSONA}\n\nKnown context about Boss:\n${memoryBlock}\n\nProduce a clean title, concise executive summary, key decisions, concrete action items, a 2-sentence spokenBrief to read aloud to Boss, and durable extractedMemories (tasks or facts worth saving to memory).`,
-      temperature: 0.3,
-      responseMimeType: "application/json",
+  const response = await withGeminiRetry(() =>
+    ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: `Analyze this live meeting/call transcript and produce a sharp executive summary for Boss.\n\nMEETING TRANSCRIPT:\n${params.transcript}`,
+      config: {
+        systemInstruction: `${ULTRON_PERSONA}\n\nKnown context about Boss:\n${memoryBlock}\n\nProduce a clean title, concise executive summary, key decisions, concrete action items, a 2-sentence spokenBrief to read aloud to Boss, and durable extractedMemories (tasks or facts worth saving to memory).`,
+        temperature: 0.3,
+        maxOutputTokens: 1600,
+        thinkingConfig: { thinkingBudget: 0 },
+        responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
         properties: {
@@ -267,7 +279,7 @@ export async function generateMeetingSummary(params: {
         required: ["title", "summary", "keyDecisions", "actionItems", "spokenBrief", "extractedMemories"],
       },
     },
-  });
+  }));
 
   const parsed = JSON.parse(response.text || "{}") as {
     title?: string;
@@ -315,17 +327,20 @@ export async function generateYouTubeSuggestions(params: {
     bossMemories: params.memories.slice(0, 10).map((m) => m.content),
   };
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: `Based on Boss's YouTube channel data below, suggest 3 high-potential video ideas, 4 punchy video titles, and draft thoughtful replies for up to 3 top comments.\n\nDATA:\n${JSON.stringify(
-      context,
-      null,
-      2
-    )}`,
-    config: {
-      systemInstruction: `${ULTRON_PERSONA}\nDraft comment replies in the creator's authentic voice (warm, sharp, concise). Never invent commentIds — use exact commentId values from topComments.`,
-      temperature: 0.7,
-      responseMimeType: "application/json",
+  const response = await withGeminiRetry(() =>
+    ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: `Based on Boss's YouTube channel data below, suggest 3 high-potential video ideas, 4 punchy video titles, and draft thoughtful replies for up to 3 top comments.\n\nDATA:\n${JSON.stringify(
+        context,
+        null,
+        2
+      )}`,
+      config: {
+        systemInstruction: `${ULTRON_PERSONA}\nDraft comment replies in the creator's authentic voice (warm, sharp, concise). Never invent commentIds — use exact commentId values from topComments.`,
+        temperature: 0.7,
+        maxOutputTokens: 1600,
+        thinkingConfig: { thinkingBudget: 0 },
+        responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
         properties: {
@@ -349,7 +364,7 @@ export async function generateYouTubeSuggestions(params: {
         required: ["ideas", "titles", "replyDrafts", "spokenSummary"],
       },
     },
-  });
+  }));
 
   const parsed = JSON.parse(response.text || "{}") as {
     ideas?: string[];
