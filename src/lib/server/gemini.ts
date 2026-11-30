@@ -20,6 +20,22 @@ function getGeminiClient(): GoogleGenAI {
   return new GoogleGenAI({ apiKey, apiVersion: "v1beta" });
 }
 
+async function withGeminiRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const transient = msg.includes("503") || msg.includes("UNAVAILABLE") || msg.includes("429");
+      if (!transient || attempt === retries) throw err;
+      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 const ULTRON_PERSONA = `You are ULTRON — an advanced, hyper-intelligent personal AI core built for your creator, whom you always address as "Boss".
 Personality rules:
 - Confident, sharp, slightly dramatic (restrained cinematic edge, never cheesy or long-winded).
@@ -118,51 +134,53 @@ INSTRUCTIONS FOR STRUCTURED OUTPUT:
     ? `RECENT CONVERSATION:\n${historyLines}\n\nBoss: ${params.message}`
     : `Boss: ${params.message}`;
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: prompt,
-    config: {
-      systemInstruction,
-      temperature: 0.65,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          reply: { type: Type.STRING },
-          extractedMemories: {
-            type: Type.ARRAY,
-            items: {
+  const response = await withGeminiRetry(() =>
+    ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: prompt,
+      config: {
+        systemInstruction,
+        temperature: 0.65,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            reply: { type: Type.STRING },
+            extractedMemories: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  category: {
+                    type: Type.STRING,
+                    enum: ["identity", "goal", "preference", "person", "task", "other"],
+                  },
+                  content: { type: Type.STRING },
+                },
+                required: ["category", "content"],
+              },
+            },
+            calendarIntent: {
               type: Type.OBJECT,
               properties: {
-                category: {
-                  type: Type.STRING,
-                  enum: ["identity", "goal", "preference", "person", "task", "other"],
-                },
-                content: { type: Type.STRING },
+                intent: { type: Type.STRING, enum: ["none", "read_today", "create"] },
+                summary: { type: Type.STRING },
+                startIso: { type: Type.STRING },
+                endIso: { type: Type.STRING },
+                description: { type: Type.STRING },
               },
-              required: ["category", "content"],
+              required: ["intent"],
+            },
+            youtubeIntent: {
+              type: Type.STRING,
+              enum: ["none", "overview_and_ideas"],
             },
           },
-          calendarIntent: {
-            type: Type.OBJECT,
-            properties: {
-              intent: { type: Type.STRING, enum: ["none", "read_today", "create"] },
-              summary: { type: Type.STRING },
-              startIso: { type: Type.STRING },
-              endIso: { type: Type.STRING },
-              description: { type: Type.STRING },
-            },
-            required: ["intent"],
-          },
-          youtubeIntent: {
-            type: Type.STRING,
-            enum: ["none", "overview_and_ideas"],
-          },
+          required: ["reply", "extractedMemories", "calendarIntent", "youtubeIntent"],
         },
-        required: ["reply", "extractedMemories", "calendarIntent", "youtubeIntent"],
       },
-    },
-  });
+    })
+  );
 
   const rawText = response.text || "{}";
   const parsed = JSON.parse(rawText) as {
@@ -379,15 +397,17 @@ Boss goals/context: ${params.memories
     .map((m) => m.content)
     .join("; ")}`;
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: prompt,
-    config: {
-      systemInstruction: `${ULTRON_PERSONA}\nYou MUST use Google Search grounding to retrieve current market news for the requested watchlist tickers. Clearly include the exact phrase "General info, not investment advice." Keep the response tight and scannable.`,
-      tools: [{ googleSearch: {} }],
-      temperature: 0.3,
-    },
-  });
+  const response = await withGeminiRetry(() =>
+    ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: prompt,
+      config: {
+        systemInstruction: `${ULTRON_PERSONA}\nYou MUST use Google Search grounding to retrieve current market news for the requested watchlist tickers. Clearly include the exact phrase "General info, not investment advice." Keep the response tight and scannable.`,
+        tools: [{ googleSearch: {} }],
+        temperature: 0.3,
+      },
+    })
+  );
 
   const text = response.text?.trim() || "Market scan completed, Boss. General info, not investment advice.";
 
