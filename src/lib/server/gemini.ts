@@ -17,7 +17,7 @@ function getGeminiClient(): GoogleGenAI {
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY is not configured in environment variables.");
   }
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({ apiKey, apiVersion: "v1beta" });
 }
 
 const ULTRON_PERSONA = `You are ULTRON — an advanced, hyper-intelligent personal AI core built for your creator, whom you always address as "Boss".

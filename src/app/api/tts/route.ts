@@ -1,5 +1,32 @@
 import { NextResponse } from "next/server";
 
+const FREE_TIER_FALLBACK_VOICE_ID = "CwhRBWXzGAHq8TQ4Fs17"; // Roger - Resonant premade voice
+
+async function callElevenLabsStream(apiKey: string, voiceId: string, text: string) {
+  const elevenUrl = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(
+    voiceId
+  )}/stream?optimize_streaming_latency=3&output_format=mp3_44100_128`;
+
+  return fetch(elevenUrl, {
+    method: "POST",
+    headers: {
+      "xi-api-key": apiKey,
+      "Content-Type": "application/json",
+      Accept: "audio/mpeg",
+    },
+    body: JSON.stringify({
+      text,
+      model_id: "eleven_flash_v2_5",
+      voice_settings: {
+        stability: 0.48,
+        similarity_boost: 0.8,
+        style: 0.25,
+        use_speaker_boost: true,
+      },
+    }),
+  });
+}
+
 export async function POST(request: Request) {
   try {
     const apiKey = process.env.ELEVENLABS_API_KEY?.trim();
@@ -18,31 +45,16 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Text is required for TTS." }, { status: 400 });
     }
 
-    // Keep voice payload focused and fast
     const clippedText = text.slice(0, 1500);
+    let upstream = await callElevenLabsStream(apiKey, voiceId, clippedText);
+    let usedFallback = false;
 
-    const elevenUrl = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(
-      voiceId
-    )}/stream?optimize_streaming_latency=3&output_format=mp3_44100_128`;
-
-    const upstream = await fetch(elevenUrl, {
-      method: "POST",
-      headers: {
-        "xi-api-key": apiKey,
-        "Content-Type": "application/json",
-        Accept: "audio/mpeg",
-      },
-      body: JSON.stringify({
-        text: clippedText,
-        model_id: "eleven_flash_v2_5",
-        voice_settings: {
-          stability: 0.48,
-          similarity_boost: 0.8,
-          style: 0.25,
-          use_speaker_boost: true,
-        },
-      }),
-    });
+    // Free ElevenLabs plans cannot use Community Library voices via API (returns 402);
+    // fall back automatically to a resonant premade voice so streaming audio still works.
+    if (upstream.status === 402 && voiceId !== FREE_TIER_FALLBACK_VOICE_ID) {
+      upstream = await callElevenLabsStream(apiKey, FREE_TIER_FALLBACK_VOICE_ID, clippedText);
+      usedFallback = true;
+    }
 
     if (!upstream.ok || !upstream.body) {
       const errDetail = await upstream.text().catch(() => "");
@@ -59,7 +71,7 @@ export async function POST(request: Request) {
       headers: {
         "Content-Type": "audio/mpeg",
         "Cache-Control": "no-store",
-        "X-Audio-Stream": "elevenlabs",
+        "X-Audio-Stream": usedFallback ? "elevenlabs-premade-fallback" : "elevenlabs",
       },
     });
   } catch (err) {

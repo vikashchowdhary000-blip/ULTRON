@@ -400,7 +400,24 @@ export function UltronConsole() {
           });
         }
       } catch {
-        // Fallback: subtle simulated speaking pulse is skipped if TTS not configured
+        // Fallback to browser Web Speech synthesis if ElevenLabs fails or quota is exhausted
+        if (typeof window !== "undefined" && "speechSynthesis" in window) {
+          await new Promise<void>((resolve) => {
+            try {
+              window.speechSynthesis.cancel();
+              const utter = new SpeechSynthesisUtterance(text);
+              utter.lang = speechLang;
+              utter.rate = 1.03;
+              utter.pitch = 0.85;
+              utter.onend = () => resolve();
+              utter.onerror = () => resolve();
+              setAudioLevel(0.42);
+              window.speechSynthesis.speak(utter);
+            } catch {
+              resolve();
+            }
+          });
+        }
       } finally {
         if (objectUrl) URL.revokeObjectURL(objectUrl);
         stopAudioMeter();
@@ -410,7 +427,7 @@ export function UltronConsole() {
         }
       }
     },
-    [ensureAudioContext, startAudioMeter, stopAudioMeter, stopPlayback, stopRecognition]
+    [ensureAudioContext, speechLang, startAudioMeter, stopAudioMeter, stopPlayback, stopRecognition]
   );
 
   const sendToUltron = useCallback(
